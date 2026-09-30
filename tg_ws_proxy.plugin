@@ -10,6 +10,7 @@ import random
 import string
 from typing import Dict, List, Optional, Set, Tuple
 from urllib.parse import urlencode
+from collections import deque
 
 from base_plugin import BasePlugin, AppEvent
 from ui.settings import Switch, Header
@@ -23,10 +24,10 @@ except ImportError:
     pass
 
 __id__ = "tg_ws_proxy_plugin"
-__name__ = "tg-ws"
+__name__ = "tg-ws-proxy"
 __description__ = " основано на https://github.com/Flowseal/tg-ws-proxy"
 __author__ = "локальный SOCKS5 прокси плагин"
-__version__ = "1.2.0"
+__version__ = "2.0.0"
 __min_version__ = "11.12.0"
 
 _TCP_NODELAY = True
@@ -48,13 +49,13 @@ _VALID_PROTOS = (PROTO_ABRIDGED_INT, PROTO_INTERMEDIATE_INT,
                  PROTO_PADDED_INTERMEDIATE_INT)
 
 
-
 DC_DEFAULT_IPS: Dict[int, str] = {
     1: '149.154.175.50',
     2: '149.154.167.51',
     3: '149.154.175.100',
     4: '149.154.167.91',
     5: '149.154.171.5',
+    203: '91.105.192.100',
 }
 
 _TG_RANGES = [
@@ -68,6 +69,28 @@ _TG_RANGES = [
      struct.unpack('!I', _socket.inet_aton('91.108.255.255'))[0]),
 ]
 
+_DC_PREFIXES = (('149.154.164.', 4, True), ('149.154.165.', 4, True), ('149.154.166.', 4, True), ('91.108.56.', 5, False))
+
+_LOG = deque(maxlen=500)
+
+def _dbg(msg):
+    line = time.strftime('%H:%M:%S') + ' ' + msg
+    _LOG.append(line)
+    try:
+        from android_utils import log as _alog
+        _alog('[tg-ws-proxy] ' + line)
+    except Exception:
+        pass
+
+def _copy_log():
+    try:
+        from org.telegram.messenger import AndroidUtilities
+        AndroidUtilities.addToClipboard('\n'.join(_LOG))
+    except Exception:
+        pass
+
+_TG_V6_PREFIXES = ('2001:b28:f23d:', '2001:b28:f23f:', '2001:67c:4e8:', '2a0a:f280:')
+
 _IP_TO_DC: Dict[str, Tuple[int, bool]] = {
     '149.154.175.50': (1, False), '149.154.175.51': (1, False),
     '149.154.175.53': (1, False), '149.154.175.54': (1, False),
@@ -80,6 +103,8 @@ _IP_TO_DC: Dict[str, Tuple[int, bool]] = {
     '149.154.175.100': (3, False), '149.154.175.101': (3, False),
     '149.154.175.102': (3, True),
     '149.154.167.91': (4, False), '149.154.167.92': (4, False),
+    '149.154.167.43': (4, True),
+    '149.154.165.120': (4, True),
     '149.154.164.250': (4, True), '149.154.166.120': (4, True),
     '149.154.166.121': (4, True), '149.154.167.118': (4, True),
     '149.154.165.111': (4, True),
@@ -92,11 +117,9 @@ _IP_TO_DC: Dict[str, Tuple[int, bool]] = {
 }
 
 
-
 _ws_blacklist:  Set[str]         = set()
 _dc_fail_until: Dict[str, float] = {}
-_ip_fail_until: Dict[str, float] = {}   
-
+_ip_fail_until: Dict[Tuple[str, str], float] = {}
 
 
 _CFPROXY_ENC: List[str] = [
@@ -126,8 +149,29 @@ CFPROXY_DOMAINS_URL = (
     '/.github/cfproxy-domains.txt'
 )
 
+def _pinned_github_opener():
+    import http.client
+    import urllib.request
+
+    class _Handler(urllib.request.HTTPSHandler):
+        def https_open(self, req):
+            if req.host.split(':')[0] != 'raw.githubusercontent.com':
+                return super().https_open(req)
+
+            class _Conn(http.client.HTTPSConnection):
+                def connect(self):
+                    self.sock = _socket.create_connection(('185.199.109.133', self.port or 443), self.timeout)
+                    self.sock = self._context.wrap_socket(self.sock, server_hostname=self.host)
+
+            try:
+                return self.do_open(_Conn, req, context=self._context)
+            except Exception:
+                return super().https_open(req)
+
+    return urllib.request.build_opener(_Handler())
+
 def _start_cfproxy_domain_refresh():
-    
+
     def _loop():
         while True:
             try:
@@ -136,7 +180,7 @@ def _start_cfproxy_domain_refresh():
                     CFPROXY_DOMAINS_URL + '?' + ''.join(
                         random.choices(string.ascii_letters, k=7)),
                     headers={'User-Agent': 'tg-ws-proxy'})
-                with urllib.request.urlopen(req, timeout=10) as r:
+                with _pinned_github_opener().open(req, timeout=10) as r:
                     text = r.read().decode('utf-8', errors='replace')
                 enc = [l.strip() for l in text.splitlines()
                        if l.strip() and not l.startswith('#')]
@@ -150,7 +194,6 @@ def _start_cfproxy_domain_refresh():
             time.sleep(3600)
     threading.Thread(target=_loop, daemon=True,
                      name='cfproxy-domains-refresh').start()
-
 
 
 class _Balancer:
@@ -184,11 +227,9 @@ _balancer = _Balancer()
 _balancer.update_domains_list(_CFPROXY_DOMAINS)
 
 
-
 _ssl_ctx = ssl.create_default_context()
 _ssl_ctx.check_hostname = False
 _ssl_ctx.verify_mode = ssl.CERT_NONE
-
 
 
 def _set_sock_opts(transport):
@@ -239,7 +280,7 @@ def _socks5_reply(code: int) -> bytes:
 
 
 def _dc_from_init(data: bytes) -> Tuple[Optional[int], bool, int]:
-    
+
     try:
         cipher = _get_java_cipher(bytes(data[8:40]), bytes(data[40:56]))
         ks = bytes(cipher.update(b'\x00' * 64))
@@ -269,7 +310,6 @@ def _patch_init_dc(data: bytes, dc: int) -> bytes:
         return data
 
 
-
 class MsgSplitter:
 
     __slots__ = ('_dec', '_proto', '_cipher_buf', '_plain_buf', '_disabled')
@@ -277,7 +317,7 @@ class MsgSplitter:
     def __init__(self, init_data: bytes, proto_int: int):
         self._dec = _get_java_cipher(bytes(init_data[8:40]),
                                       bytes(init_data[40:56]))
-        self._dec.update(b'\x00' * 64)   
+        self._dec.update(b'\x00' * 64)
         self._proto      = proto_int
         self._cipher_buf = bytearray()
         self._plain_buf  = bytearray()
@@ -316,7 +356,7 @@ class MsgSplitter:
         return parts
 
     def flush(self) -> List[bytes]:
-        
+
         if not self._cipher_buf:
             return []
         tail = bytes(self._cipher_buf)
@@ -358,7 +398,6 @@ class MsgSplitter:
             return 0
         total = 4 + payload
         return None if avail < total else total
-
 
 
 class WsHandshakeError(Exception):
@@ -412,10 +451,7 @@ class RawWebSocket:
             f'Connection: Upgrade\r\n'
             f'Sec-WebSocket-Key: {ws_key}\r\n'
             f'Sec-WebSocket-Version: 13\r\n'
-            f'Sec-WebSocket-Protocol: binary\r\n'
-            f'Origin: https://web.telegram.org\r\n'
-            f'User-Agent: Mozilla/5.0 (Android 14; Mobile; rv:125.0) '
-            f'Gecko/125.0 Firefox/125.0\r\n\r\n'
+            f'Sec-WebSocket-Protocol: binary\r\n\r\n'
         ).encode())
         await writer.drain()
 
@@ -532,11 +568,12 @@ class RawWebSocket:
         return op, await self.reader.readexactly(plen)
 
 
-
 class _WsPool:
     def __init__(self):
         self._idle:      Dict[Tuple[int, bool], list] = {}
         self._refilling: Set[Tuple[int, bool]]        = set()
+        self._refill_failures: Dict[Tuple[int, bool], int]   = {}
+        self._refill_after:    Dict[Tuple[int, bool], float] = {}
 
     async def get(self, dc: int, is_media: bool,
                   target_ip: str, domains: List[str]) -> Optional[RawWebSocket]:
@@ -545,7 +582,7 @@ class _WsPool:
         bucket = self._idle.get(key, [])
         while bucket:
             ws, ts = bucket.pop(0)
-            if now - ts > _WS_POOL_MAX_AGE or ws._closed:
+            if now - ts > _WS_POOL_MAX_AGE or ws._closed or ws.writer.transport.is_closing():
                 asyncio.create_task(self._close(ws))
                 continue
             self._schedule_refill(key, target_ip, domains)
@@ -554,10 +591,12 @@ class _WsPool:
         return None
 
     def report_success(self, dc: int, is_media: bool):
-        pass  
+        key = (dc, is_media)
+        self._refill_failures.pop(key, None)
+        self._refill_after.pop(key, None)
 
     def _schedule_refill(self, key, target_ip, domains):
-        if key in self._refilling:
+        if key in self._refilling or time.monotonic() < self._refill_after.get(key, 0):
             return
         self._refilling.add(key)
         asyncio.create_task(self._refill(key, target_ip, domains))
@@ -568,6 +607,7 @@ class _WsPool:
             needed = _WS_POOL_SIZE - len(bucket)
             if needed <= 0:
                 return
+            connected = 0
             tasks = [asyncio.create_task(self._connect_one(target_ip, domains))
                      for _ in range(needed)]
             for t in tasks:
@@ -575,28 +615,36 @@ class _WsPool:
                     ws = await t
                     if ws:
                         bucket.append((ws, time.monotonic()))
+                        connected += 1
                 except Exception:
                     pass
+            _dbg(f'pool refill dc{key[0]}{"m" if key[1] else ""} via {target_ip}: {connected}/{needed}')
+            if connected:
+                self.report_success(key[0], key[1])
+            else:
+                failures = self._refill_failures.get(key, 0) + 1
+                self._refill_failures[key] = failures
+                self._refill_after[key] = time.monotonic() + min(1.0 * (2 ** min(failures - 1, 12)), 3600.0)
         finally:
             self._refilling.discard(key)
 
     @staticmethod
     async def _connect_one(target_ip, domains) -> Optional[RawWebSocket]:
         for domain in domains:
-            
             try:
                 return await RawWebSocket.connect(
                     target_ip, domain, timeout=7, sni='sprinthost.ru')
-            except Exception:
-                pass
-            
+            except Exception as exc:
+                _dbg(f'pool front fail {domain} via {target_ip}: {exc!r}')
             try:
                 return await RawWebSocket.connect(target_ip, domain, timeout=8)
             except WsHandshakeError as exc:
+                _dbg(f'pool direct handshake fail {domain} via {target_ip}: {exc.status_code} {exc.status_line}')
                 if exc.is_redirect:
                     continue
                 return None
-            except Exception:
+            except Exception as exc:
+                _dbg(f'pool direct fail {domain} via {target_ip}: {exc!r}')
                 return None
         return None
 
@@ -691,16 +739,16 @@ class _CfWorkerPool:
 
 _cf_worker_pool = _CfWorkerPool()
 
-
 async def _bridge_ws(local_reader, local_writer, ws: RawWebSocket,
-                     splitter: Optional[MsgSplitter] = None):
-    
+                     splitter: Optional[MsgSplitter] = None, tag: str = ''):
+    stats_ud = [0, 0, time.monotonic()]
+
     async def tcp_to_ws():
         try:
             while True:
                 chunk = await local_reader.read(65536)
+                stats_ud[0] += len(chunk)
                 if not chunk:
-                    
                     if splitter:
                         tail = splitter.flush()
                         if tail:
@@ -725,6 +773,7 @@ async def _bridge_ws(local_reader, local_writer, ws: RawWebSocket,
                 data = await ws.recv()
                 if data is None:
                     break
+                stats_ud[1] += len(data)
                 local_writer.write(data)
                 if local_writer.transport.get_write_buffer_size() > 65536:
                     await local_writer.drain()
@@ -736,6 +785,8 @@ async def _bridge_ws(local_reader, local_writer, ws: RawWebSocket,
     try:
         await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
     finally:
+        if tag:
+            _dbg(f'end {tag} up={stats_ud[0]} down={stats_ud[1]} {time.monotonic() - stats_ud[2]:.1f}s')
         for t in tasks:
             t.cancel()
         for t in tasks:
@@ -781,35 +832,38 @@ async def _bridge_tcp(local_reader, local_writer, remote_reader, remote_writer):
                 pass
 
 
-
 async def _do_fallback(local_reader, local_writer,
                        init_data: bytes,
                        dc: int, is_media: bool,
                        splitter: Optional[MsgSplitter]) -> bool:
+    _dbg(f'fallback start dc{dc}{"m" if is_media else ""}')
     fallback_ip = DC_DEFAULT_IPS.get(dc)
     if not fallback_ip:
+        _dbg(f'fallback no ip for dc{dc} -> drop')
         return False
 
-    
+
     pooled = await _cf_worker_pool.get(dc, fallback_ip)
     if pooled:
         ws, _ = pooled
+        _dbg(f'fallback cf worker pool hit dc{dc}')
         await ws.send(init_data)
-        await _bridge_ws(local_reader, local_writer, ws, splitter=None)
+        await _bridge_ws(local_reader, local_writer, ws, splitter=None, tag=f'fb-cfworker dc{dc}')
         return True
 
-    
+
     query = urlencode({'dst': fallback_ip, 'dc': str(dc)})
     path  = f'/apiws?{query}'
     for wdomain in _cf_worker_pool.available_domains():
         try:
             ws = await RawWebSocket.connect(wdomain, wdomain, path=path, timeout=10)
+            _dbg(f'fallback cf worker ok {wdomain} dc{dc}')
             await ws.send(init_data)
-            await _bridge_ws(local_reader, local_writer, ws, splitter=None)
+            await _bridge_ws(local_reader, local_writer, ws, splitter=None, tag=f'fb-cfworker dc{dc}')
             return True
-        except Exception:
+        except Exception as exc:
+            _dbg(f'fallback cf worker fail {wdomain}: {exc!r}')
             continue
-
 
     chosen_domain = None
     ws = None
@@ -819,27 +873,29 @@ async def _do_fallback(local_reader, local_writer,
             ws = await RawWebSocket.connect(domain, domain, timeout=10)
             chosen_domain = base_domain
             break
-        except Exception:
+        except Exception as exc:
+            _dbg(f'fallback cf proxy fail {domain}: {exc!r}')
             continue
 
     if ws is not None:
         if chosen_domain:
             _balancer.update_domain_for_dc(dc, chosen_domain)
+        _dbg(f'fallback cf proxy ok {chosen_domain} dc{dc}')
         await ws.send(init_data)
-        await _bridge_ws(local_reader, local_writer, ws, splitter)
+        await _bridge_ws(local_reader, local_writer, ws, splitter, tag=f'fb-cfproxy dc{dc}')
         return True
-
 
     try:
         rr, rw = await asyncio.wait_for(
             asyncio.open_connection(fallback_ip, 443, limit=1048576),
             timeout=10)
+        _dbg(f'fallback tcp ok {fallback_ip} dc{dc}')
         rw.write(init_data)
         await rw.drain()
         await _bridge_tcp(local_reader, local_writer, rr, rw)
         return True
-    except Exception:
-        pass
+    except Exception as exc:
+        _dbg(f'fallback tcp fail {fallback_ip}: {exc!r}')
 
     return False
 
@@ -851,8 +907,8 @@ class WsProxyPlugin(BasePlugin):
         self.loop = None
         self.server = None
         self.default_port = 1081
-        
-        self.dc_opt: Dict[int, str] = DC_DEFAULT_IPS.copy()
+
+        self.dc_opt: Dict[int, str] = {2: '149.154.167.220', 4: '149.154.167.220'}
 
     def enable_client_proxy(self, port: int):
         try:
@@ -888,6 +944,7 @@ class WsProxyPlugin(BasePlugin):
             pass
 
     def on_plugin_load(self):
+        _dbg(f'loaded tg-ws-proxy build=8 dc_opt={self.dc_opt}')
         _start_cfproxy_domain_refresh()
         self.proxy_thread = threading.Thread(
             target=self.run_proxy_server, args=(self.default_port,), daemon=True)
@@ -928,15 +985,20 @@ class WsProxyPlugin(BasePlugin):
             self.loop.close()
 
     def create_settings(self) -> list:
-        return [
+        items = [
             Header(text="Settings WS Proxy"),
             Switch(key="auto_start", text="Auto start", default=True),
         ]
+        try:
+            from ui.settings import Text
+            items.append(Text(text="Copy log", on_click=lambda v=None: _copy_log()))
+        except Exception:
+            pass
+        return items
 
     async def handle_client(self, local_reader, local_writer):
         _set_sock_opts(local_writer.transport)
         try:
-             
             hdr = await asyncio.wait_for(local_reader.readexactly(2), timeout=10)
             if hdr[0] != 5:
                 return
@@ -966,8 +1028,15 @@ class WsProxyPlugin(BasePlugin):
 
             dst_port = struct.unpack('!H', await local_reader.readexactly(2))[0]
 
-            
+            if ':' in dst_ip and dst_ip.lower().startswith(_TG_V6_PREFIXES):
+                _dbg(f'ipv6 reject {dst_ip}')
+                local_writer.write(_socks5_reply(0x03))
+                await local_writer.drain()
+                return
+
+
             if not _is_telegram_ip(dst_ip):
+                _dbg(f'passthrough {dst_ip}:{dst_port}')
                 try:
                     rr, rw = await asyncio.wait_for(
                         asyncio.open_connection(dst_ip, dst_port, limit=1048576),
@@ -984,7 +1053,6 @@ class WsProxyPlugin(BasePlugin):
             local_writer.write(_socks5_reply(0x00))
             await local_writer.drain()
 
-            
             try:
                 initial_data = await asyncio.wait_for(
                     local_reader.readexactly(64), timeout=15)
@@ -994,10 +1062,17 @@ class WsProxyPlugin(BasePlugin):
             if _is_http_transport(initial_data):
                 return
 
-             
             dc, is_media, proto_int = _dc_from_init(initial_data)
+            init_dc = (dc, is_media)
+            if dst_ip not in _IP_TO_DC:
+                dc, is_media = None, False
+                for _pfx, _pdc, _pmedia in _DC_PREFIXES:
+                    if dst_ip.startswith(_pfx):
+                        _IP_TO_DC[dst_ip] = (_pdc, _pmedia)
+                        _dbg(f'prefix map {dst_ip} -> dc{_pdc}{"m" if _pmedia else ""}')
+                        break
 
-            if dst_ip in _IP_TO_DC:
+            if dst_ip in _IP_TO_DC and not (dst_ip == '149.154.167.220' and dc in (2, 4)):
                 real_dc, real_is_media = _IP_TO_DC[dst_ip]
                 dc       = real_dc
                 is_media = real_is_media
@@ -1005,8 +1080,21 @@ class WsProxyPlugin(BasePlugin):
                                                -dc if is_media else dc)
                 _, _, proto_int = _dc_from_init(initial_data)
 
-            
+            _dbg(f'conn {dst_ip}:{dst_port} init={init_dc} final=dc{dc}{"m" if is_media else ""} proto={hex(proto_int)}')
+            if dc is None:
+                try:
+                    rr, rw = await asyncio.wait_for(
+                        asyncio.open_connection(dst_ip, dst_port, limit=1048576),
+                        timeout=10)
+                    rw.write(initial_data)
+                    await rw.drain()
+                    await _bridge_tcp(local_reader, local_writer, rr, rw)
+                except Exception as exc:
+                    _dbg(f'direct tcp fail {dst_ip}:{dst_port}: {exc!r}')
+                return
+
             if dc is None or dc not in self.dc_opt:
+                _dbg(f'dc{dc} not in dc_opt -> fallback')
                 splitter = None
                 if dc and proto_int in _VALID_PROTOS:
                     try:
@@ -1023,16 +1111,18 @@ class WsProxyPlugin(BasePlugin):
             target   = self.dc_opt[dc]
             domains  = _ws_domains(dc, is_media)
             any_cf   = bool(_cf_worker_pool._worker_domains or _balancer.domains)
+            ws       = None
+            ip_key   = (target, key)
 
-            
             if (key in _ws_blacklist
-                    or (now < _ip_fail_until.get(target, 0) and any_cf)):
+                    or (now < _ip_fail_until.get(ip_key, 0) and any_cf)):
+                _dbg(f'cooldown/blacklist dc{dc}{"m" if is_media else ""} blacklisted={key in _ws_blacklist}')
 
                 if key not in _ws_blacklist:
-                    
+
                     ws = await _ws_pool.get(dc, is_media, target, domains)
                     if ws:
-                        pass  
+                        pass
                     else:
                         splitter = None
                         if proto_int in _VALID_PROTOS:
@@ -1054,13 +1144,15 @@ class WsProxyPlugin(BasePlugin):
                                        initial_data, dc, is_media, splitter)
                     return
 
-            
+
             ws_timeout = _WS_FAIL_TIMEOUT if now < _dc_fail_until.get(key, 0) else 5.0
             ws_failed_redirect = False
             ws_timed_out       = False
             all_redirects      = True
 
-            ws = await _ws_pool.get(dc, is_media, target, domains)
+            if ws is None:
+                ws = await _ws_pool.get(dc, is_media, target, domains)
+                _dbg(f'ws pool {"hit" if ws else "miss"} dc{dc}{"m" if is_media else ""} via {target}')
 
             if ws is None:
                 for domain in domains:
@@ -1070,21 +1162,25 @@ class WsProxyPlugin(BasePlugin):
                         all_redirects = False
                         break
                     except WsHandshakeError as exc:
+                        _dbg(f'ws handshake fail dc{dc}{"m" if is_media else ""} {domain} via {target}: {exc.status_code} {exc.status_line}')
                         if exc.is_redirect:
                             ws_failed_redirect = True
                             continue
                         else:
                             all_redirects = False
                     except asyncio.TimeoutError:
+                        _dbg(f'ws timeout dc{dc}{"m" if is_media else ""} {domain} via {target}')
                         ws_timed_out = True
                         break
-                    except Exception:
+                    except Exception as exc:
+                        _dbg(f'ws error dc{dc}{"m" if is_media else ""} {domain} via {target}: {exc!r}')
                         all_redirects = False
 
-            
+
             if ws is None:
+                _dbg(f'ws failed dc{dc}{"m" if is_media else ""} timed_out={ws_timed_out} redirect={ws_failed_redirect} -> fallback')
                 if ws_timed_out:
-                    _ip_fail_until[target] = now + _IP_FAIL_COOLDOWN
+                    _ip_fail_until[ip_key] = now + _IP_FAIL_COOLDOWN
 
                 if ws_failed_redirect and all_redirects:
                     _ws_blacklist.add(key)
@@ -1101,8 +1197,9 @@ class WsProxyPlugin(BasePlugin):
                                    initial_data, dc, is_media, splitter)
                 return
 
-            
-            _ip_fail_until.pop(target, None)
+
+            _ip_fail_until.pop(ip_key, None)
+            _dbg(f'ws ok dc{dc}{"m" if is_media else ""} via {target}')
             _ws_pool.report_success(dc, is_media)
 
             splitter = None
@@ -1113,7 +1210,7 @@ class WsProxyPlugin(BasePlugin):
                     pass
 
             await ws.send(initial_data)
-            await _bridge_ws(local_reader, local_writer, ws, splitter)
+            await _bridge_ws(local_reader, local_writer, ws, splitter, tag=f'ws dc{dc}{"m" if is_media else ""}')
 
         except asyncio.TimeoutError:
             pass
@@ -1121,8 +1218,8 @@ class WsProxyPlugin(BasePlugin):
             pass
         except asyncio.CancelledError:
             pass
-        except Exception:
-            pass
+        except Exception as exc:
+            _dbg(f'handle_client error: {exc!r}')
         finally:
             try:
                 local_writer.close()
